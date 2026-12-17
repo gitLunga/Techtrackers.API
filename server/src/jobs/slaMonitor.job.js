@@ -21,6 +21,7 @@
  */
 import env from '../config/env.js';
 import logger from '../config/logger.js';
+import { describeCalendar } from '../services/calendar.service.js';
 import { runEscalationSweep } from '../services/escalation.service.js';
 
 let timer = null;
@@ -58,6 +59,10 @@ export function startSlaMonitor() {
   if (timer) return timer;
 
   logger.info(`SLA monitor started; sweeping every ${env.SLA_JOB_INTERVAL_MS / 1000}s`);
+  // The active working calendar, logged once at boot. Every deadline and
+  // every breach figure depends on it, and a misconfigured SLA_TIMEZONE or
+  // SLA_DAY_END is otherwise invisible until someone questions a report.
+  logger.info(`SLA working calendar: ${describeCalendar()}`);
   timer = setInterval(tick, env.SLA_JOB_INTERVAL_MS);
   timer.unref();
 

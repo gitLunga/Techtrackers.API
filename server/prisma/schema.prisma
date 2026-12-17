@@ -280,6 +280,25 @@ model Log {
   closedAt        DateTime?
   escalationLevel Int       @default(0) // 0 none, 1 warn, 2 urgent, 3 breached
 
+  /**
+   * THE SLA CLOCK STOPS WHILE A TICKET IS ON HOLD.
+   *
+   * A ticket waiting on a part, a vendor or a reply from the reporter is not
+   * one anyone is failing to work on. Escalating it anyway only teaches
+   * people that escalations mean nothing.
+   *
+   * pausedAt   when the current hold started, null when not on hold
+   * pausedMs   total WORKING milliseconds spent on hold over the ticket's
+   *            life, kept for reporting ("how much of this ticket's age was
+   *            waiting on someone else?")
+   *
+   * On resume, responseDueAt and resolutionDueAt are pushed out by the hold's
+   * working duration, so a plain `now > dueAt` breach check stays honest
+   * afterwards without having to know the ticket's hold history.
+   */
+  pausedAt        DateTime?
+  pausedMs        Int       @default(0)
+
   attachments    LogAttachment[]
   statusHistory  LogStatusHistory[]
   chatMessages   LogChat[]

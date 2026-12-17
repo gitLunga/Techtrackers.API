@@ -68,11 +68,18 @@ describe('the full ticket lifecycle', () => {
     expect(log.sla).not.toBeNull();
     expect(log.timestamps.responseDueAt).toBeTruthy();
     expect(log.timestamps.resolutionDueAt).toBeTruthy();
-    // HIGH priority is a 60-minute response target, and the deadline is
-    // measured from creation, not from assignment.
-    const minutes =
-      (new Date(log.timestamps.responseDueAt) - new Date(log.timestamps.createdAt)) / 60000;
-    expect(Math.round(minutes)).toBe(60);
+    /**
+     * HIGH priority is a 60-minute response target, measured from creation
+     * rather than from assignment — and in WORKING minutes.
+     *
+     * The wall-clock gap is deliberately not asserted: a ticket logged at
+     * 16:25 has its deadline at 09:25 the next working day, which is 17 hours
+     * later by the clock and exactly 60 minutes of working time. Asserting
+     * the wall-clock figure would make this test pass or fail depending on
+     * what time of day it ran, which is the very confusion the business-hours
+     * calendar exists to remove.
+     */
+    expect(log.slaStatus.responseRemainingWorkingMinutes).toBe(60);
 
     // The clock is live on the response, so the UI needs no second request.
     expect(log.slaStatus.percentConsumed).toBe(0);
@@ -281,5 +288,98 @@ describe('authentication is required', () => {
   it('refuses a malformed bearer token', async () => {
     const res = await request(app).get(api('/logs')).set(auth('not-a-real-token'));
     expect(res.status).toBe(401);
+  });
+});
+
+/**
+ * The SLA clock around a hold, driven through the real status endpoint.
+ *
+ * The unit tests prove evaluate() reads a pause correctly. This proves the
+ * other half: that changeStatus RECORDS the hold and, on resume, moves the
+ * deadlines out by the working time the hold consumed. Without that second
+ * part a hold would simply forgive the elapsed time, and a ticket could sit
+ * on hold for a week and come back with its original deadline intact.
+ */
+describe('putting a ticket on hold stops and restarts its SLA clock', () => {
+  let ticketId;
+  let originalResolutionDueAt;
+
+  beforeAll(async () => {
+    const created = await request(app)
+      .post(api('/logs'))
+      .set(auth(tokens.staff))
+      .field('title', 'Projector needs a replacement lamp ordered from the supplier')
+      .field('description', 'Cannot be fixed until the part arrives, so it will go on hold.')
+      .field('categoryId', String(world.category.id))
+      .field('priority', 'HIGH');
+
+    ticketId = created.body.data.id;
+    originalResolutionDueAt = new Date(created.body.data.timestamps.resolutionDueAt);
+
+    await request(app)
+      .post(api(`/logs/${ticketId}/assign`))
+      .set(auth(tokens.hod))
+      .send({ technicianId: world.users.tech.id });
+  });
+
+  it('records when the hold started', async () => {
+    const res = await request(app)
+      .patch(api(`/logs/${ticketId}/status`))
+      .set(auth(tokens.tech))
+      .send({ status: LOG_STATUS.ON_HOLD, note: 'Waiting on the supplier for a replacement lamp.' });
+
+    expect(res.status).toBe(200);
+
+    const stored = await prisma.log.findUnique({ where: { id: ticketId } });
+    expect(stored.pausedAt).toBeTruthy();
+    // The clock is reported as stopped, so the UI can say so rather than
+    // showing a countdown that never moves.
+    expect(res.body.data.slaStatus.clockPaused).toBe(true);
+  });
+
+  it('pushes both deadlines out by the hold duration when work resumes', async () => {
+    // A hold in a test lasts milliseconds, so the start is backdated to make
+    // the effect measurable. Two working hours is the smallest duration that
+    // is unambiguous whatever time of day the suite runs.
+    const { elapsedWorkingMs } = await import('../../src/services/calendar.service.js');
+    const twoWorkingHoursAgo = new Date();
+    let backdated = new Date(twoWorkingHoursAgo.getTime() - 2 * 60 * 60 * 1000);
+    // Walk back until two WORKING hours really separate the two instants,
+    // otherwise an overnight run would backdate into a closed period and the
+    // hold would measure as zero.
+    for (let i = 0; i < 20 && elapsedWorkingMs(backdated, new Date()) < 2 * 60 * 60 * 1000; i += 1) {
+      backdated = new Date(backdated.getTime() - 4 * 60 * 60 * 1000);
+    }
+    const heldWorkingMs = elapsedWorkingMs(backdated, new Date());
+
+    await prisma.log.update({ where: { id: ticketId }, data: { pausedAt: backdated } });
+
+    const res = await request(app)
+      .patch(api(`/logs/${ticketId}/status`))
+      .set(auth(tokens.tech))
+      .send({ status: LOG_STATUS.IN_PROGRESS, note: 'Lamp arrived, fitting it now.' });
+
+    expect(res.status).toBe(200);
+
+    const stored = await prisma.log.findUnique({ where: { id: ticketId } });
+
+    // The hold is over and its duration is banked for reporting.
+    expect(stored.pausedAt).toBeNull();
+    expect(stored.pausedMs).toBeGreaterThan(0);
+
+    // The deadline moved out, and the distance it moved is measured in
+    // WORKING time — which is the only comparison that means anything here.
+    // In wall-clock terms a two-working-hour hold can move a Friday deadline
+    // by three days; that is correct, and comparing those two numbers
+    // directly (as a first draft of this test did) only measures the weekend.
+    const newDueAt = new Date(stored.resolutionDueAt);
+    expect(newDueAt.getTime()).toBeGreaterThan(originalResolutionDueAt.getTime());
+
+    const movedWorkingMs = elapsedWorkingMs(originalResolutionDueAt, newDueAt);
+    // A minute of slack for the time the requests themselves took.
+    expect(Math.abs(movedWorkingMs - heldWorkingMs)).toBeLessThan(60_000);
+
+    // And it is running again.
+    expect(res.body.data.slaStatus.clockPaused).toBe(false);
   });
 });

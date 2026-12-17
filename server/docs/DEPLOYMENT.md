@@ -414,17 +414,87 @@ and budget for that rather than discovering it during an incident.
 
 ---
 
+## Deploying with Docker
+
+Everything below assumes a VPS with Docker installed and a DNS A record for
+your domain pointing at it.
+
+```bash
+# 1. Configuration. Start from .env.example; these are the ones with no
+#    sensible default:
+cat > .env.prod <<'ENV'
+DOMAIN=techtrackers.tut.ac.za
+ACME_EMAIL=ops@tut.ac.za
+POSTGRES_USER=techtrackers
+POSTGRES_PASSWORD=<openssl rand -base64 24>
+JWT_ACCESS_SECRET=<openssl rand -base64 48>
+JWT_REFRESH_SECRET=<openssl rand -base64 48>
+SLA_DAY_START=08:00
+SLA_DAY_END=16:30
+ENV
+
+# 2. The frontend. Built in its own repo; Caddy serves the output.
+#    (in Techtrackers.Web)  npm ci && npm run build
+#    then copy dist/ to server/web-dist/ on this machine
+
+# 3. Up
+docker compose --env-file .env.prod -f docker-compose.prod.yml up -d
+
+# 4. Seed the reference data, once
+docker compose -f docker-compose.prod.yml exec api npm run db:seed
+```
+
+Migrations run automatically on every API start, so a deploy can never serve
+new code against an old schema.
+
+**What you get:** HTTPS with automatic renewal, the frontend and API on one
+origin (so no CORS and no build-time API URL), PostgreSQL that is not exposed
+to the internet, attachments on a persistent volume, and a nightly backup.
+
+**Before you trust it:** work through §2.2 — VAPID and SMTP are still unset by
+default, so push notifications and password reset do nothing until you
+configure them.
+
+### Backups
+
+A `backup` service runs `pg_dump` every 24 hours into `./backups`, keeping 14
+days. Two things it cannot do for you:
+
+```bash
+# 1. Copy them OFF this machine. A backup on the same disk as the database is
+#    not a backup. Uncomment the rclone/rsync line at the end of
+#    scripts/backup.sh.
+
+# 2. Test a restore, monthly. Into a throwaway database, so it touches
+#    nothing:
+./scripts/restore.sh backups/techtrackers-<newest>.dump \
+    --into techtrackers_restore_test
+```
+
+`restore.sh` refuses to overwrite an existing database unless you pass
+`--force`, so the safe form cannot destroy anything by mistake.
+
+---
+
 ## What is not done yet
 
 Honest list, so nothing here reads as more finished than it is:
 
-- **No Dockerfile or production compose**
-- **No backups**
-- **SMTP unconfigured** — password reset does not work for real users
-- **VAPID keys unset** — push is dead until generated
-- **Business-hours SLA** — the clock is wall-clock, so a ticket logged Friday
-  16:00 burns the weekend and breaches by Monday while campus is shut. This is
-  Phase 3 and it makes every current SLA figure wrong for TUT.
-- **`ON_HOLD` does not stop the clock** — a ticket waiting on a part keeps
-  escalating
+- **SMTP unconfigured** — password reset does not work for real users; OTP
+  codes print to the server console
+- **VAPID keys unset** — push notifications are silently dead until you run
+  `npx web-push generate-vapid-keys`
+- **Backups are not copied off the machine**, and no restore has been
+  scheduled — the script is there, the habit is not
+- **The Docker setup has not been run end to end.** It was written and
+  syntax-checked, but there was no Docker daemon available to build the image
+  or start the stack, and Caddy was not installed to validate the Caddyfile.
+  Expect to fix something on first run.
+- **`SLA_DAY_START`/`SLA_DAY_END` are a guess** — ordinary South African
+  office hours, not TUT's. Set them, and add the public-holiday list.
+- **Existing tickets kept their original deadlines** when the working
+  calendar was introduced. Those were computed on wall-clock time, so SLA
+  figures that span the change-over are not comparable. Deliberate: silently
+  rewriting historical deadlines would be worse than a documented
+  discontinuity.
 - **No frontend tests** — lint and build only

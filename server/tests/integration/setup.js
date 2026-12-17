@@ -29,6 +29,7 @@
 // application module is imported, so it cannot rely on env.js having done it.
 import 'dotenv/config';
 import { execSync } from 'node:child_process';
+import { readdir } from 'node:fs/promises';
 import { beforeAll, afterAll } from 'vitest';
 
 /** Derive a test database URL from the development one. */
@@ -98,14 +99,27 @@ beforeAll(async () => {
     }
   }
 
-  // Apply migrations only if the schema is not already current. `migrate
-  // deploy` is idempotent but costs a few seconds, and this runs per file.
-  const migrated = await prisma
-    .$queryRaw`SELECT 1 FROM pg_tables WHERE schemaname = 'public' AND tablename = 'logs'`
-    .then((r) => r.length > 0)
-    .catch(() => false);
+  /**
+   * Apply migrations only when the test database is actually behind, because
+   * `migrate deploy` costs a few seconds and this runs once per test file.
+   *
+   * "Behind" is decided by comparing the number of applied migrations against
+   * the number of migration directories. An earlier version of this checked
+   * whether the `logs` table existed, which is true forever after the first
+   * run — so a NEW migration never reached the test database, and the whole
+   * suite failed with "column does not exist" on the next schema change.
+   * That is exactly what happened when the SLA hold columns were added.
+   */
+  const onDisk = (await readdir(new URL('../../prisma/migrations', import.meta.url), { withFileTypes: true }))
+    .filter((entry) => entry.isDirectory())
+    .length;
 
-  if (!migrated) {
+  const applied = await prisma
+    .$queryRaw`SELECT count(*)::int AS count FROM _prisma_migrations WHERE finished_at IS NOT NULL`
+    .then((rows) => rows[0]?.count ?? 0)
+    .catch(() => 0);
+
+  if (applied < onDisk) {
     execSync('npx prisma migrate deploy', {
       stdio: 'pipe',
       env: { ...process.env, DATABASE_URL: testUrl },

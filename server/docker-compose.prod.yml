@@ -1,0 +1,158 @@
+# server/docker-compose.prod.yml
+# -----------------------------------------------------------------------------
+# WHY THIS FILE EXISTS
+#   docker-compose.yml next to this one starts a PostgreSQL for development
+#   and nothing else. This is the whole system: database, API, reverse proxy
+#   with automatic HTTPS, and a nightly backup — one command on a fresh VPS.
+#
+#       docker compose -f docker-compose.prod.yml up -d
+#
+# WHAT IT ASSUMES
+#   A .env.prod file beside it (see .env.example and docs/DEPLOYMENT.md), and
+#   a DNS A record pointing your domain at the machine. Caddy obtains and
+#   renews the certificate itself; there is no certbot step and no cron for it.
+#
+# WHY ONE API INSTANCE
+#   Socket.IO here uses the in-memory adapter, and the SLA sweep is an
+#   in-process timer. Two instances would break real-time for half the users
+#   and run the sweep twice. Scaling out needs the Redis adapter and
+#   SLA_JOB_ENABLED=false on all but one instance — see docs/DEPLOYMENT.md.
+#   For a department-sized service desk, one instance is not the constraint.
+#
+# WHY NO PUBLISHED DATABASE PORT
+#   The dev compose publishes 5432 so you can reach it with psql. This one
+#   deliberately does not: the database is reachable only from the compose
+#   network. A PostgreSQL exposed to the internet with a password you chose in
+#   a hurry is how these systems get taken.
+name: techtrackers-prod
+
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: "${POSTGRES_USER:?set POSTGRES_USER in .env.prod}"
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env.prod}"
+      POSTGRES_DB: ${POSTGRES_DB:-techtrackers}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      # The API's `depends_on` waits for this, so a migration on startup can
+      # never race a database that is still coming up.
+      test: ['CMD-SHELL', 'pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB:-techtrackers}']
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    # tini is the image's entrypoint, but this also protects anything spawned
+    # by the migrate-then-start shell.
+    init: true
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      NODE_ENV: production
+      PORT: 5000
+      DATABASE_URL: "postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-techtrackers}?schema=public"
+      # Caddy serves the frontend and the API from ONE origin, so the browser
+      # never makes a cross-origin request and this list exists only as a
+      # backstop for anything that does.
+      CORS_ORIGINS: "https://${DOMAIN:?set DOMAIN in .env.prod}"
+      JWT_ACCESS_SECRET: "${JWT_ACCESS_SECRET:?generate one with openssl rand -base64 48}"
+      JWT_REFRESH_SECRET: "${JWT_REFRESH_SECRET:?generate one with openssl rand -base64 48}"
+      # Attachments. `local` is a legitimate choice HERE and almost nowhere
+      # else, because the named volume below is a real persistent disk. Switch
+      # to s3 if you ever run more than one instance — and run
+      # `npm run storage:migrate -- --commit` first. See docs/DEPLOYMENT.md.
+      STORAGE_DRIVER: ${STORAGE_DRIVER:-local}
+      UPLOAD_DIR: /app/uploads
+      S3_BUCKET: ${S3_BUCKET:-}
+      S3_REGION: ${S3_REGION:-us-east-1}
+      S3_ENDPOINT: ${S3_ENDPOINT:-}
+      S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID:-}
+      S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:-}
+      S3_FORCE_PATH_STYLE: ${S3_FORCE_PATH_STYLE:-false}
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASS: ${SMTP_PASS:-}
+      MAIL_FROM: "${MAIL_FROM:-Techtrackers <no-reply@localhost>}"
+      VAPID_PUBLIC_KEY: ${VAPID_PUBLIC_KEY:-}
+      VAPID_PRIVATE_KEY: ${VAPID_PRIVATE_KEY:-}
+      VAPID_SUBJECT: "${VAPID_SUBJECT:-mailto:admin@localhost}"
+      # The working calendar the SLA clock runs on. Defaults are South African
+      # office hours; set them to TUT's real ones. See docs/DEPLOYMENT.md.
+      SLA_BUSINESS_HOURS: ${SLA_BUSINESS_HOURS:-true}
+      SLA_TIMEZONE: ${SLA_TIMEZONE:-Africa/Johannesburg}
+      SLA_WORKING_DAYS: "${SLA_WORKING_DAYS:-1,2,3,4,5}"
+      SLA_DAY_START: "${SLA_DAY_START:-08:00}"
+      SLA_DAY_END: "${SLA_DAY_END:-16:30}"
+      SLA_HOLIDAYS: ${SLA_HOLIDAYS:-}
+    volumes:
+      # Attachments survive `docker compose down` and every redeploy. This
+      # volume is the thing that makes STORAGE_DRIVER=local safe here.
+      - uploads:/app/uploads
+    # Not published to the host. Only Caddy reaches it, over the compose
+    # network.
+    expose:
+      - '5000'
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on:
+      - api
+    ports:
+      - '80:80'
+      - '443:443'
+      - '443:443/udp'   # HTTP/3
+    environment:
+      DOMAIN: ${DOMAIN}
+      # Let's Encrypt uses this to warn you before a certificate expires.
+      ACME_EMAIL: "${ACME_EMAIL:?set ACME_EMAIL in .env.prod}"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      # The built frontend. Build it in the web repo (`npm run build`) and put
+      # dist/ here — see docs/DEPLOYMENT.md.
+      - ${WEB_DIST:-./web-dist}:/srv/web:ro
+      # Certificates and ACME account keys. Losing this volume means
+      # re-issuing on next start, which is rate-limited by Let's Encrypt, so
+      # it is a named volume rather than a throwaway.
+      - caddy_data:/data
+      - caddy_config:/config
+
+  # Nightly pg_dump. Runs as its own container rather than a host cron so the
+  # backup ships with the stack and cannot be forgotten when the server is
+  # rebuilt. See scripts/backup.sh for what it does and how to restore.
+  backup:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      PGHOST: db
+      PGUSER: ${POSTGRES_USER}
+      PGPASSWORD: ${POSTGRES_PASSWORD}
+      PGDATABASE: ${POSTGRES_DB:-techtrackers}
+      BACKUP_DIR: /backups
+      BACKUP_KEEP_DAYS: ${BACKUP_KEEP_DAYS:-14}
+      BACKUP_INTERVAL_SECONDS: ${BACKUP_INTERVAL_SECONDS:-86400}
+    volumes:
+      - ./scripts/backup.sh:/usr/local/bin/backup.sh:ro
+      # A bind mount, not a named volume, ON PURPOSE: you need to be able to
+      # copy these off the machine. A backup that lives only on the server it
+      # backs up is not a backup.
+      - ${BACKUP_DIR:-./backups}:/backups
+    entrypoint: ['/bin/sh', '/usr/local/bin/backup.sh', '--loop']
+
+volumes:
+  pgdata:
+  uploads:
+  caddy_data:
+  caddy_config:

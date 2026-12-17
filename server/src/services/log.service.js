@@ -42,6 +42,7 @@ import {
   STATUS_TRANSITIONS,
 } from '../constants/index.js';
 import * as storage from './storage/index.js';
+import { elapsedWorkingMs, addWorkingMs } from './calendar.service.js';
 import * as slaService from './sla.service.js';
 import * as notificationService from './notification.service.js';
 import { emitToLog } from '../realtime/emitter.js';
@@ -528,6 +529,46 @@ export async function changeStatus({ logId, toStatus, note, actor, systemGenerat
   // Reopening clears the resolution stamp so reports do not count it as solved.
   if (existing.status === LOG_STATUS.RESOLVED && toStatus === LOG_STATUS.IN_PROGRESS) {
     data.resolvedAt = null;
+  }
+
+  /**
+   * STOPPING AND RESTARTING THE SLA CLOCK AROUND A HOLD.
+   *
+   * Going ON_HOLD only records when the hold started; sla.evaluate() reads
+   * `pausedAt` and reasons as though time stopped there, so nothing accrues
+   * and nothing escalates while the ticket waits on a part or a reply.
+   *
+   * Coming OFF hold is where the real work happens: both deadlines are
+   * pushed forward by the WORKING time the hold consumed. That is what lets
+   * every other breach check in the system stay a plain `now > dueAt`
+   * comparison — the deadline itself has already absorbed the hold, so
+   * nothing downstream needs to know the ticket's hold history.
+   *
+   * responseDueAt moves only while the ticket is still unanswered. Once
+   * respondedAt is set that deadline is settled, and moving it would rewrite
+   * a result that has already been recorded.
+   */
+  if (toStatus === LOG_STATUS.ON_HOLD && existing.status !== LOG_STATUS.ON_HOLD) {
+    data.pausedAt = now;
+  }
+
+  if (existing.status === LOG_STATUS.ON_HOLD && toStatus !== LOG_STATUS.ON_HOLD) {
+    const heldWorkingMs = existing.pausedAt ? elapsedWorkingMs(existing.pausedAt, now) : 0;
+
+    data.pausedAt = null;
+    data.pausedMs = (existing.pausedMs ?? 0) + heldWorkingMs;
+
+    if (heldWorkingMs > 0) {
+      if (existing.resolutionDueAt) {
+        data.resolutionDueAt = addWorkingMs(existing.resolutionDueAt, heldWorkingMs);
+      }
+      if (existing.responseDueAt && !existing.respondedAt) {
+        data.responseDueAt = addWorkingMs(existing.responseDueAt, heldWorkingMs);
+      }
+      logger.debug(
+        `Ticket ${existing.reference} resumed after ${Math.round(heldWorkingMs / 60000)} working minute(s) on hold; deadlines moved out`,
+      );
+    }
   }
 
   const updated = await prisma.$transaction(async (tx) => {

@@ -1,0 +1,50 @@
+# server/.dockerignore
+# -----------------------------------------------------------------------------
+# WHY THIS FILE EXISTS
+#   Everything not listed here is sent to the Docker daemon as build context
+#   and then copied into the image by `COPY . .`. Without it three bad things
+#   happen:
+#
+#     1. node_modules from the host is shipped into the image, where it may
+#        contain binaries built for a different platform — which breaks the
+#        Prisma engine in ways that are very hard to diagnose.
+#     2. .env is baked into a layer. Anyone who can pull the image has the
+#        database password and the JWT secrets. Layers persist even if a later
+#        step deletes the file.
+#     3. uploads/ — every attachment users have ever added — is copied into
+#        the image and shipped around with it.
+#
+#   The first costs an hour of confusion. The second and third are breaches.
+
+# Dependencies are installed inside the image, for the image's platform.
+node_modules
+npm-debug.log*
+
+# SECRETS. Never in an image.
+.env
+.env.*
+!.env.example
+
+# User data. Belongs in a volume or a bucket, never in the image.
+uploads
+
+# Not needed at runtime, and each one is cache invalidation for no benefit.
+.git
+.github
+tests
+docs
+coverage
+scripts/concurrency-check.mjs
+*.md
+!README.md
+
+# Local tooling and editor noise.
+.vscode
+.idea
+.DS_Store
+vitest.config.js
+eslint.config.js
+docker-compose*.yml
+Dockerfile
+.dockerignore
+Caddyfile

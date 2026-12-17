@@ -33,6 +33,7 @@ import prisma from '../config/prisma.js';
 import ApiError from '../utils/ApiError.js';
 import { ESCALATION_THRESHOLDS, LOG_STATUS } from '../constants/index.js';
 import * as auditService from './audit.service.js';
+import { elapsedWorkingMs, addWorkingMs } from './calendar.service.js';
 
 const MINUTE_MS = 60_000;
 
@@ -60,11 +61,22 @@ export async function resolveSlaForPriority(priority, client = prisma) {
   return sla;
 }
 
-/** Both deadlines, from one reference instant. */
+/**
+ * Both deadlines, from one reference instant.
+ *
+ * The minutes on an SLA row are WORKING minutes, so they are added through
+ * the calendar rather than to the clock. "Four hours to resolve" means four
+ * hours of a working day, which for a ticket logged at 16:00 on Friday lands
+ * on Monday morning — not Saturday evening, when nobody is on campus and the
+ * old arithmetic put it.
+ *
+ * With SLA_BUSINESS_HOURS=false the calendar is a pass-through and this is
+ * exactly the wall-clock addition it replaced.
+ */
 export function computeDeadlines(sla, from = new Date()) {
   return {
-    responseDueAt: new Date(from.getTime() + sla.responseMinutes * MINUTE_MS),
-    resolutionDueAt: new Date(from.getTime() + sla.resolutionMinutes * MINUTE_MS),
+    responseDueAt: addWorkingMs(from, sla.responseMinutes * MINUTE_MS),
+    resolutionDueAt: addWorkingMs(from, sla.resolutionMinutes * MINUTE_MS),
   };
 }
 
@@ -106,16 +118,39 @@ export async function deleteSla(id, actorId) {
 export function evaluate(log, now = new Date()) {
   const terminal = log.status === LOG_STATUS.RESOLVED || log.status === LOG_STATUS.CLOSED;
 
-  const msUntil = (date) => (date ? new Date(date).getTime() - now.getTime() : null);
+  /**
+   * THE CLOCK STOPS WHILE A TICKET IS ON HOLD.
+   *
+   * A ticket waiting on a part, a vendor or a user's reply is not a ticket
+   * anyone is failing to work on, and escalating it only teaches people that
+   * escalations mean nothing. So while the status is ON_HOLD the engine
+   * reasons as though time stopped at the moment it went on hold.
+   *
+   * The stored deadlines are pushed out by the hold duration when it RESUMES
+   * (see log.service.changeStatus), which is what keeps a simple
+   * `now > dueAt` breach check honest afterwards.
+   */
+  const heldSince = log.status === LOG_STATUS.ON_HOLD && log.pausedAt ? new Date(log.pausedAt) : null;
+  const effectiveNow = heldSince && heldSince < now ? heldSince : now;
+
+  const msUntil = (date) => (date ? new Date(date).getTime() - effectiveNow.getTime() : null);
 
   const responseRemainingMs = msUntil(log.responseDueAt);
   const resolutionRemainingMs = msUntil(log.resolutionDueAt);
 
+  /**
+   * Progress is measured in WORKING time, not wall-clock time.
+   *
+   * The budget is the working time between creation and the deadline, which
+   * is exactly what computeDeadlines added — so this stays correct without
+   * needing the `sla` relation loaded, and keeps working for tickets whose
+   * deadline was later pushed out by a hold.
+   */
   const totalWindowMs =
     log.resolutionDueAt && log.createdAt
-      ? new Date(log.resolutionDueAt).getTime() - new Date(log.createdAt).getTime()
+      ? elapsedWorkingMs(log.createdAt, log.resolutionDueAt)
       : null;
-  const elapsedMs = log.createdAt ? now.getTime() - new Date(log.createdAt).getTime() : 0;
+  const elapsedMs = log.createdAt ? elapsedWorkingMs(log.createdAt, effectiveNow) : 0;
 
   const consumedFraction =
     totalWindowMs && totalWindowMs > 0 ? Math.max(0, elapsedMs / totalWindowMs) : 0;
@@ -147,6 +182,33 @@ export function evaluate(log, now = new Date()) {
     resolutionRemainingMs,
     responseRemainingMinutes: responseRemainingMs === null ? null : Math.round(responseRemainingMs / MINUTE_MS),
     resolutionRemainingMinutes: resolutionRemainingMs === null ? null : Math.round(resolutionRemainingMs / MINUTE_MS),
+    /**
+     * Two different questions, both worth answering:
+     *   resolutionRemainingMinutes  wall-clock until the deadline instant —
+     *                               what a countdown next to a date shows
+     *   ...WorkingMinutes           how much of the SLA budget is actually
+     *                               left — over a weekend the first keeps
+     *                               falling and this one does not
+     */
+    responseRemainingWorkingMinutes:
+      log.responseDueAt == null
+        ? null
+        : Math.round(
+            (effectiveNow < new Date(log.responseDueAt)
+              ? elapsedWorkingMs(effectiveNow, log.responseDueAt)
+              : -elapsedWorkingMs(log.responseDueAt, effectiveNow)) / MINUTE_MS,
+          ),
+    resolutionRemainingWorkingMinutes:
+      log.resolutionDueAt == null
+        ? null
+        : Math.round(
+            (effectiveNow < new Date(log.resolutionDueAt)
+              ? elapsedWorkingMs(effectiveNow, log.resolutionDueAt)
+              : -elapsedWorkingMs(log.resolutionDueAt, effectiveNow)) / MINUTE_MS,
+          ),
+    /** True while the clock is stopped, so the UI can say so rather than
+     *  showing a countdown that is not moving. */
+    clockPaused: Boolean(heldSince),
     // Clamped for display: a progress bar should stop at 100%, but `dueLevel`
     // above uses the unclamped value so a badly overdue ticket still reads 3.
     percentConsumed: Math.min(100, Math.round(consumedFraction * 100)),

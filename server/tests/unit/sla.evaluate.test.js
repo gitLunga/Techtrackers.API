@@ -18,8 +18,26 @@
  *   occur in real rows.
  */
 import { describe, it, expect } from 'vitest';
-import { evaluate } from '../../src/services/sla.service.js';
-import { LOG_STATUS, ESCALATION_THRESHOLDS } from '../../src/constants/index.js';
+
+/**
+ * THE WORKING CALENDAR IS SWITCHED OFF FOR THIS FILE, deliberately.
+ *
+ * Everything here — the escalation thresholds, breach detection, the
+ * terminal-state rule, clamping — is logic that behaves identically whether
+ * the clock counts working hours or wall-clock hours. Leaving the calendar on
+ * would make each case depend on whether its fixture instants happen to fall
+ * inside office hours, which tests the calendar twice and this logic badly.
+ *
+ * The calendar has its own tests in calendar.service.test.js, and its
+ * interaction with evaluate() — weekends, holds, deadlines that move — is
+ * covered in sla.business-hours.test.js. This file is about the rules.
+ *
+ * Set before the import, because env.js reads process.env once at load.
+ */
+process.env.SLA_BUSINESS_HOURS = 'false';
+
+const { evaluate } = await import('../../src/services/sla.service.js');
+const { LOG_STATUS, ESCALATION_THRESHOLDS } = await import('../../src/constants/index.js');
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;

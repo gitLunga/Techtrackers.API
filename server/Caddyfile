@@ -1,0 +1,96 @@
+# server/Caddyfile
+# -----------------------------------------------------------------------------
+# WHY THIS FILE EXISTS
+#   Three jobs that would otherwise be three separate pieces of work:
+#
+#     1. HTTPS, obtained and renewed automatically. No certbot, no renewal
+#        cron, no expired-certificate outage eighteen months from now. This
+#        matters beyond security: service workers, PWA installability and web
+#        push ALL refuse to run over plain http:// outside localhost, so
+#        without TLS there is no app on any phone.
+#
+#     2. One origin for the frontend and the API. The browser only ever talks
+#        to https://your-domain, so there is no cross-origin request, no CORS
+#        list to maintain, and no VITE_API_BASE_URL to set at build time —
+#        the frontend's defaults (/api/v1 and /) are already right.
+#
+#     3. SPA routing. Any unknown path serves index.html, so refreshing on
+#        /staff/tickets/42 loads the app instead of 404ing.
+#
+# ORDER MATTERS HERE
+#   Caddy sorts most directives by specificity, but `handle` blocks are
+#   evaluated in the order written. The API paths must come before the
+#   catch-all, or every request would be answered with index.html.
+
+{
+	email {$ACME_EMAIL}
+	# To test against Let's Encrypt's staging CA first — strongly advised, the
+	# production rate limit is 5 failures per account per hostname per hour —
+	# uncomment the next line, start once, confirm a certificate is issued,
+	# then comment it out and restart.
+	# acme_ca https://acme-staging-v02.api.letsencrypt.org/directory
+}
+
+{$DOMAIN} {
+	encode zstd gzip
+
+	# --- the API -------------------------------------------------------------
+	handle /api/* {
+		reverse_proxy api:5000
+	}
+
+	# WebSocket upgrade is handled by reverse_proxy automatically; it needs its
+	# own block only because the path differs from /api.
+	handle /socket.io/* {
+		reverse_proxy api:5000
+	}
+
+	# Uptime checks hit this without needing to know the API's path prefix.
+	handle /health {
+		reverse_proxy api:5000
+	}
+
+	# --- the frontend --------------------------------------------------------
+	handle {
+		root * /srv/web
+		# try_files sends anything that is not a real file to index.html, which
+		# is what makes client-side routing survive a page refresh.
+		try_files {path} /index.html
+		file_server
+	}
+
+	# --- headers -------------------------------------------------------------
+	header {
+		# HSTS. Once a browser has seen this it refuses plain http for a year,
+		# which closes the downgrade window on every later visit.
+		# Add `preload` only when you are certain: it is slow to undo.
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		# This application needs no camera, microphone or payment access. Saying
+		# so explicitly means a future dependency cannot quietly ask for them.
+		Permissions-Policy "camera=(), microphone=(), payment=(), usb=()"
+		# Caddy announces itself by default; there is no reason to tell a
+		# scanner which proxy and version it is talking to.
+		-Server
+	}
+
+	# The service worker must never be served from cache, or a browser can keep
+	# running last month's worker — and with it last month's push handling —
+	# long after a deploy.
+	@serviceworker path /sw.js
+	header @serviceworker Cache-Control "no-cache, no-store, must-revalidate"
+
+	# Hashed asset filenames change whenever their contents do, so they can be
+	# cached hard and for a long time.
+	@immutable path /assets/*
+	header @immutable Cache-Control "public, max-age=31536000, immutable"
+
+	log {
+		output file /data/access.log {
+			roll_size 10MiB
+			roll_keep 5
+		}
+	}
+}

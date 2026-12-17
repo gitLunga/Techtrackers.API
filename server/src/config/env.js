@@ -75,6 +75,32 @@ const schema = z.object({
     .transform((v) => v === 'true'),
   SLA_JOB_INTERVAL_MS: z.coerce.number().int().min(1000).default(60_000),
 
+  /**
+   * THE WORKING CALENDAR THE SLA CLOCK RUNS ON.
+   *
+   * Without this the clock is wall-clock: a ticket logged at 16:00 on Friday
+   * with a four-hour target is "breached" by 20:00 that evening and has been
+   * escalated to level 3 by Monday, while the campus was shut the whole time.
+   * Every breach figure is then inflated by every evening and weekend.
+   *
+   * Defaults are ordinary South African office hours so the system behaves
+   * sensibly out of the box. They are NOT TUT's hours — set them. A 24/7 desk
+   * sets SLA_BUSINESS_HOURS=false and gets the old behaviour exactly.
+   */
+  SLA_BUSINESS_HOURS: z
+    .enum(['true', 'false'])
+    .default('true')
+    .transform((v) => v === 'true'),
+  SLA_TIMEZONE: z.string().default('Africa/Johannesburg'),
+  // 0 = Sunday. The default is Monday to Friday.
+  SLA_WORKING_DAYS: z.string().default('1,2,3,4,5'),
+  SLA_DAY_START: z.string().default('08:00'),
+  SLA_DAY_END: z.string().default('16:30'),
+  // Comma-separated YYYY-MM-DD. South African public holidays are published
+  // yearly and move (a Sunday holiday is observed on the Monday), so this is
+  // a list to maintain rather than a rule to compute.
+  SLA_HOLIDAYS: z.string().default(''),
+
   SMTP_HOST: z.string().optional(),
   SMTP_PORT: z.coerce.number().int().optional(),
   SMTP_USER: z.string().optional(),
